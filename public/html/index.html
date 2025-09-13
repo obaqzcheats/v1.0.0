@@ -1,0 +1,267 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+body{background:#0b0f12;color:#e6eef6;font-family:Arial;margin:18px}
+.card{background:#0f1416;border:1px solid #263238;padding:12px;border-radius:10px}
+#chat{height:320px;overflow:auto;padding:8px;background:#081015;border-radius:8px}
+.msg{margin-bottom:8px;padding:6px;border-radius:6px;background:#081a1f}
+input,textarea,button{padding:8px;border-radius:6px;border:none;background:#0b1216;color:#e6eef6}
+button{cursor:pointer}
+.small{font-size:.85em;color:#9fb0bb}
+</style>
+</head>
+<body>
+
+<div id="register" class="card">
+  <input id="displayName" placeholder="display name (optional)"><br><br>
+  <input id="regPassword" type="password" placeholder="password to protect your key locally"><br><br>
+  <button id="btnRegister">reg</button>
+  <p class="small" id="regStatus"></p>
+</div>
+
+<div id="loginArea" class="card" style="margin-top:12px;">
+  <input id="loginId" placeholder="your user id"><br><br>
+  <input id="loginPassword" type="password" placeholder="password to unlock key"><br><br>
+  <button id="btnLogin">unlockx</button>
+  <p class="small" id="loginStatus"></p>
+</div>
+
+<div id="chatArea" style="display:none;" class="card">
+  <div id="chat"></div>
+  <textarea id="msg" rows="3" placeholder="type a message..."></textarea><br>
+  <input id="recipients" placeholder="recipient ids comma-separated (leave blank = broadcast to all)"><br><br>
+  <button id="sendBtn">send to</button>
+  <button id="logoutBtn" style="background:#a33;color:#fff">logout</button>
+</div>
+
+<script>
+
+
+function idbPut(name, val){ return new Promise((res,rej)=>{
+  const r = indexedDB.open("e2ee-db",1);
+  r.onupgradeneeded = ()=> r.result.createObjectStore("store");
+  r.onsuccess = ()=> {
+    const tx = r.result.transaction("store","readwrite"); tx.objectStore("store").put(val, name);
+    tx.oncomplete = ()=> { res(true); r.result.close(); };
+    tx.onerror = e=> rej(e);
+  };
+  r.onerror = e=> rej(e);
+});}
+function idbGet(name){ return new Promise((res,rej)=>{
+  const r = indexedDB.open("e2ee-db",1);
+  r.onupgradeneeded = ()=> r.result.createObjectStore("store");
+  r.onsuccess = ()=> {
+    const tx = r.result.transaction("store","readonly"); const req = tx.objectStore("store").get(name);
+    req.onsuccess = ()=> { res(req.result); r.result.close(); };
+    req.onerror = e=> rej(e);
+  };
+  r.onerror = e=> rej(e);
+});}
+function idbDel(name){ return new Promise((res,rej)=>{
+  const r = indexedDB.open("e2ee-db",1);
+  r.onupgradeneeded = ()=> r.result.createObjectStore("store");
+  r.onsuccess = ()=> {
+    const tx = r.result.transaction("store","readwrite"); tx.objectStore("store").delete(name);
+    tx.oncomplete = ()=> { res(true); r.result.close(); };
+    tx.onerror = e=> rej(e);
+  };
+  r.onerror = e=> rej(e);
+});}
+
+const enc = s=> new TextEncoder().encode(s);
+const dec = b=> new TextDecoder().decode(b);
+const toB64 = b=> btoa(String.fromCharCode(...new Uint8Array(b)));
+const fromB64 = s=> { const str = atob(s); const u = new Uint8Array(str.length); for(let i=0;i<str.length;i++) u[i]=str.charCodeAt(i); return u.buffer; };
+
+
+// ai function dont mind this
+async function deriveAesKeyFromPassword(password, saltBuffer){
+  const baseKey = await crypto.subtle.importKey("raw", enc(password), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: saltBuffer, iterations: 300000, hash: "SHA-256" },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    true,
+    ["encrypt","decrypt"]
+  );
+}
+
+let myid = null;
+let mypriv = null;
+let mydis = null;
+let ws = null;
+
+const regStatus = document.getElementById("regStatus");
+const loginStatus = document.getElementById("loginStatus");
+const chatDiv = document.getElementById("chat");
+const chatArea = document.getElementById("chatArea");
+
+document.getElementById("btnRegister").onclick = async () => {
+  try {
+    const display = document.getElementById("displayName").value.trim() || null;
+    const pass = document.getElementById("regPassword").value;
+    if (!pass) { regStatus.innerText = "choose a password to protect your local key"; return; }
+    regStatus.innerText = "Generating RSA keypair...";
+    const kp = await crypto.subtle.generateKey({ name:"RSA-OAEP", modulusLength:2048, publicExponent:new Uint8Array([1,0,1]), hash:"SHA-256" }, true, ["encrypt","decrypt"]);
+    const pubSpki = await crypto.subtle.exportKey("spki", kp.publicKey);
+    const pubB64 = toB64(pubSpki);
+
+    const privPkcs8 = await crypto.subtle.exportKey("pkcs8", kp.privateKey);
+    const privB64 = toB64(privPkcs8);
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const aesKey = await deriveAesKeyFromPassword(pass, salt.buffer);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await crypto.subtle.encrypt({ name:"AES-GCM", iv }, aesKey, fromB64(privB64));
+    const storeObj = { salt: toB64(salt.buffer), iv: toB64(iv.buffer), ciphertext: toB64(ciphertext) };
+
+    const resp = await fetch("/register", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ displayName: display, publicKey: pubB64 }) });
+    if (!resp.ok) { regStatus.innerText = "server register failed: " + await resp.text(); return; }
+    const data = await resp.json(); // { id }
+    const uid = data.id;
+    await idbPut("priv_"+uid, storeObj);
+    await idbPut("meta_"+uid, JSON.stringify({ displayName: display }));
+    regStatus.innerText = "Registered. Your user id: " + uid + " — keep this id and your password safe. Use Unlock to connect.";
+    document.getElementById("loginId").value = uid;
+  } catch(e){ console.error(e); regStatus.innerText = "error: " + e.message; }
+};
+
+document.getElementById("btnLogin").onclick = async () => {
+  try {
+    const uid = document.getElementById("loginId").value.trim();
+    const pass = document.getElementById("loginPassword").value;
+    if(!uid || !pass){ loginStatus.innerText = "id+password required"; return; }
+    loginStatus.innerText = "Loading key...";
+    const stored = await idbGet("priv_"+uid);
+    if(!stored){ loginStatus.innerText = "no encrypted key found for this id on this device"; return; }
+    // derive key and decrypt
+    const salt = fromB64(stored.salt);
+    const iv = fromB64(stored.iv);
+    const aesKey = await deriveAesKeyFromPassword(pass, salt);
+    let raw;
+    try {
+      raw = await crypto.subtle.decrypt({ name:"AES-GCM", iv: new Uint8Array(iv) }, aesKey, fromB64(stored.ciphertext));
+    } catch(e){ loginStatus.innerText = "incorrect password or corrupted key"; return; }
+    const privB64 = toB64(raw);
+    mypriv = await crypto.subtle.importKey("pkcs8", fromB64(privB64), { name:"RSA-OAEP", hash:"SHA-256" }, true, ["decrypt"]);
+    myid = uid;
+    const meta = await idbGet("meta_"+uid);
+    mydis = meta ? JSON.parse(meta).displayName : null;
+    loginStatus.innerText = "Unlocked. Connecting...";
+    startchat();
+  } catch(e){ console.error(e); loginStatus.innerText = "error: "+e.message; }
+};
+
+async function startchat(){
+  document.getElementById("register").style.display = "none";
+  document.getElementById("loginArea").style.display = "none";
+  chatArea.style.display = "block";
+
+  ws = new WebSocket("ws://" + location.host);
+  ws.onopen = ()=> console.log("ws open");
+  ws.onmessage = async (ev)=> {
+    try {
+      const envelope = JSON.parse(ev.data);
+      if (!Array.isArray(envelope.recipients)) return;
+      if (!envelope.recipients.includes(myid)) return;
+      await trydandshow(envelope);
+    } catch(e){ console.warn("bad envelope", e); }
+  };
+
+  try {
+    const resp = await fetch("/messages");
+    const last = await resp.json();
+    for(const env of last){
+      if (Array.isArray(env.recipients) && env.recipients.includes(myid)){
+        await trydandshow(env);
+      }
+    }
+  } catch(e){ console.warn("couldn't load history", e); }
+}
+
+async function trydandshow(env){
+  try {
+    const wrappedB64 = env.wkeys && env.wkeys[myid];
+    if (!wrappedB64) return;
+    const wrapped = fromB64(wrappedB64);
+    const rawAes = await crypto.subtle.decrypt({ name:"RSA-OAEP" }, mypriv, wrapped);
+    const aesKey = await crypto.subtle.importKey("raw", rawAes, { name:"AES-GCM" }, false, ["decrypt"]);
+    const iv = fromB64(env.iv);
+    const ct = fromB64(env.ciphertext);
+    const plain = await crypto.subtle.decrypt({ name:"AES-GCM", iv: new Uint8Array(iv) }, aesKey, ct);
+    const text = dec(plain);
+    appmsg(env.senderId === myid ? "me" : (env.senderDisplay||env.senderId), text, new Date(env.ts));
+  } catch(e){
+    console.warn("decryption failed or not for us", e);
+  }
+}
+
+function appmsg(sender, text, ts){
+  const d = document.createElement("div");
+  d.className = "msg";
+  d.innerHTML = `<b>${escapehtml(sender)}</b> <span class="small">${ts.toLocaleString()}</span><div>${escapehtml(text)}</div>`;
+  chatDiv.appendChild(d);
+  chatDiv.scrollTop = chatDiv.scrollHeight;
+}
+function escapehtml(s){ return s.replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); }
+
+document.getElementById("sendBtn").onclick = async () => {
+  const txt = document.getElementById("msg").value.trim();
+  if(!txt) return;
+  let recipientInput = document.getElementById("recipients").value.trim();
+  let recipients = null;
+  try {
+    const pubresp = await fetch("/pubkeys");
+    const publist = await pubresp.json(); // array { id, displayName, publicKey }
+    if (!recipientInput) {
+      recipients = publist.map(u => u.id);
+    } else {
+      const ids = recipientInput.split(",").map(s=>s.trim()).filter(Boolean);
+      const set = new Set(publist.map(u=>u.id));
+      recipients = ids.filter(i => set.has(i));
+      if (recipients.length === 0){ alert("no valid recipients found"); return; }
+    }
+
+    const aesKey = await crypto.subtle.generateKey({ name:"AES-GCM", length:256 }, true, ["encrypt","decrypt"]);
+    const rawAes = await crypto.subtle.exportKey("raw", aesKey);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name:"AES-GCM", iv }, aesKey, enc(txt));
+
+    const wkeys = {};
+    for (const u of publist) {
+      if (!recipients.includes(u.id)) continue;
+      try {
+        const pub = await crypto.subtle.importKey("spki", fromB64(u.publicKey), { name:"RSA-OAEP", hash:"SHA-256" }, true, ["encrypt"]);
+        const wrapped = await crypto.subtle.encrypt({ name:"RSA-OAEP" }, pub, rawAes);
+        wkeys[u.id] = toB64(wrapped);
+      } catch(e) {
+        console.warn("couldnt wrap for", u.id, e);
+      }
+    }
+
+    const envelope = {
+      senderId: myid,
+      senderDisplay: mydis,
+      recipients,
+      iv: toB64(iv.buffer),
+      ciphertext: toB64(ct),
+      wkeys,
+      ts: Date.now()
+    };
+
+    ws.send(JSON.stringify(envelope));
+    appmsg("me", txt, new Date(envelope.ts));
+    document.getElementById("msg").value = "";
+  } catch(e){ console.error(e); alert("send failed: "+e.message); }
+};
+
+document.getElementById("logoutBtn").onclick = async () => {
+  if (!myid) return;
+  await idbDel("priv_"+myid);
+  await idbDel("meta_"+myid);
+  location.reload();
+};
+</script>
+</body>
+</html>
